@@ -1,0 +1,960 @@
+<!doctype html>
+<html lang="id">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Multi-Runner Pro — Vanilla HTML/JS</title>
+
+  <!-- Tailwind CDN (play) -->
+  <script src="https://cdn.tailwindcss.com"></script>
+
+  <!-- Lucide Icons -->
+  <script type="module" src="https://cdn.jsdelivr.net/npm/lucide@0.258.0/dist/lucide.min.esm.js"></script>
+  <script nomodule src="https://cdn.jsdelivr.net/npm/lucide@0.258.0/dist/lucide.min.js"></script>
+
+  <!-- Chart.js for charts -->
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js"></script>
+
+  <style>
+    /* small additions to match original styles */
+    .custom-scrollbar::-webkit-scrollbar { width: 6px; }
+    .custom-scrollbar::-webkit-scrollbar-track { background: #f1f5f9; }
+    .custom-scrollbar::-webkit-scrollbar-thumb { background-color: #cbd5e1; border-radius: 20px; }
+    .select-text { user-select: text; }
+    .animate-in { animation: fadeIn .18s ease both; }
+    @keyframes fadeIn { from {opacity:0; transform: translateY(-4px);} to {opacity:1; transform:none;} }
+  </style>
+</head>
+<body class="min-h-screen bg-slate-50 text-slate-800 font-sans pb-20 relative select-none">
+  <div id="app" class="max-w-6xl mx-auto"></div>
+
+  <template id="toast-tpl">
+    <div class="pointer-events-auto flex items-center gap-3 px-4 py-3 rounded-lg shadow-lg border animate-in slide-in-from-right-10 bg-white border-slate-200 text-slate-800">
+      <div class="icon"></div>
+      <span class="msg text-sm font-medium"></span>
+      <button class="ml-2 hover:opacity-70 close-btn"><svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" fill="none" stroke="currentColor"><path d="M3 3l10 10M13 3L3 13" stroke-linecap="round" stroke-linejoin="round" stroke-width="2"/></svg></button>
+    </div>
+  </template>
+
+  <script>
+  (function(){
+    // --- Utilities (from your React code) ---
+    const formatTime = (time) => {
+      if (typeof time !== 'number' || isNaN(time)) return "00:00.00";
+      const milliseconds = `0${Math.floor((time % 1000) / 10)}`.slice(-2);
+      const seconds = `0${Math.floor((time / 1000) % 60)}`.slice(-2);
+      const minutes = `0${Math.floor((time / 60000) % 60)}`.slice(-2);
+      const hours = Math.floor(time / 3600000);
+      return hours > 0 
+        ? `${hours}:${minutes}:${seconds}.${milliseconds}` 
+        : `${minutes}:${seconds}.${milliseconds}`;
+    };
+    const formatTimeAxis = (ms) => {
+      const totalSec = Math.floor(ms / 1000);
+      const min = Math.floor(totalSec / 60);
+      const sec = totalSec % 60;
+      return `${min}:${sec < 10 ? '0' : ''}${sec}`;
+    };
+    const parseTargetToMs = (str) => {
+      if (!str) return 0;
+      const parts = str.split(':');
+      if (parts.length !== 2) return 0;
+      const min = parseInt(parts[0], 10) || 0;
+      const sec = parseInt(parts[1], 10) || 0;
+      return (min * 60000) + (sec * 1000);
+    };
+
+    // --- State & Persistence ---
+    const LS = {
+      runners: 'runnerApp_runners',
+      masterTime: 'runnerApp_masterTime',
+      targetPaceStr: 'runnerApp_targetPaceStr',
+      gridCols: 'runnerApp_gridCols'
+    };
+
+    const getLS = (k, fallback) => {
+      try { const v = localStorage.getItem(k); return v ? JSON.parse(v) : fallback; } catch(e){ return fallback; }
+    };
+    const setLS = (k, v) => {
+      try { localStorage.setItem(k, JSON.stringify(v)); } catch(e){ console.warn('ls err',e); }
+    };
+
+    // initial state
+    let masterTime = (() => {
+      const raw = localStorage.getItem(LS.masterTime);
+      return raw ? parseInt(raw, 10) : 0;
+    })();
+    let isRunning = false;
+    let runners = getLS(LS.runners, [{ id: 1, name: 'Pelari 1', splits: [], finished: false, finalTime: null }]);
+    let targetPaceStr = localStorage.getItem(LS.targetPaceStr) || "";
+    let targetPaceMs = parseTargetToMs(targetPaceStr);
+    let gridCols = (() => {
+      const raw = localStorage.getItem(LS.gridCols);
+      if (raw && raw !== 'auto') return parseInt(raw, 10);
+      return 'auto';
+    })();
+    let selectedRunnerIds = [];
+    let analysisResult = null;
+    let isAnalyzing = false;
+    let showAnalysis = false;
+    let isAnalysisOpen = true;
+    let isDetailsOpen = true;
+    const toasts = [];
+    let modal = { isOpen: false, title: '', message: '', onConfirm: null, type: 'danger' };
+    let filterRunnerId = 'all';
+    let sortMode = 'grouped';
+    let viewMode = 'table';
+
+    // runtime refs
+    let intervalId = null;
+    let startTimeRef = 0;
+    const fileInput = document.createElement('input');
+    fileInput.type = 'file';
+    fileInput.accept = '.csv,.txt';
+    fileInput.style.display = 'none';
+    document.body.appendChild(fileInput);
+
+    // Chart instance
+    let lineChartInstance = null;
+
+    // --- Helper functions ---
+    function saveAll() {
+      setLS(LS.runners, runners);
+      localStorage.setItem(LS.masterTime, String(masterTime));
+      localStorage.setItem(LS.targetPaceStr, targetPaceStr);
+      localStorage.setItem(LS.gridCols, String(gridCols));
+      render();
+    }
+
+    function addToast(message, type='info') {
+      const id = Date.now() + Math.random();
+      const t = { id, message, type };
+      toasts.push(t);
+      renderToasts();
+      setTimeout(() => {
+        const idx = toasts.findIndex(x=>x.id===id);
+        if (idx !== -1) { toasts.splice(idx,1); renderToasts(); }
+      }, 3000);
+    }
+
+    function renderToasts() {
+      const container = document.getElementById('toast-container');
+      if (!container) return;
+      container.innerHTML = '';
+      toasts.forEach(t => {
+        const tpl = document.getElementById('toast-tpl');
+        const clone = tpl.content.cloneNode(true);
+        const outer = clone.querySelector('div');
+        const icon = clone.querySelector('.icon');
+        const msg = clone.querySelector('.msg');
+        msg.textContent = t.message;
+        const closeBtn = clone.querySelector('.close-btn');
+        closeBtn.addEventListener('click', () => {
+          const idx = toasts.findIndex(x=>x.id===t.id);
+          if (idx !== -1) toasts.splice(idx,1);
+          renderToasts();
+        });
+        if (t.type === 'success') icon.innerHTML = '<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" fill="none" stroke="currentColor"><path d="M20 6L9 17l-5-5" stroke-linecap="round" stroke-linejoin="round" stroke-width="2"/></svg>';
+        else if (t.type==='error') icon.innerHTML = '<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" fill="none" stroke="currentColor"><path d="M10 3v14M3 10h14" stroke-linecap="round" stroke-linejoin="round" stroke-width="2"/></svg>';
+        else icon.innerHTML = '<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" fill="none" stroke="currentColor"><circle cx="10" cy="10" r="8" stroke-width="2"/></svg>';
+        container.appendChild(clone);
+      });
+    }
+
+    function openModal(obj) {
+      modal = { ...modal, ...obj, isOpen: true };
+      renderModal();
+    }
+    function closeModal() { modal.isOpen = false; renderModal(); }
+
+    function toggleTimer() {
+      isRunning = !isRunning;
+      if (isRunning) {
+        startTimeRef = Date.now() - masterTime;
+        intervalId = setInterval(() => {
+          masterTime = Date.now() - startTimeRef;
+          document.getElementById('master-time').textContent = formatTime(masterTime);
+        }, 10);
+        addToast("Stopwatch dimulai", "info");
+      } else {
+        clearInterval(intervalId);
+        intervalId = null;
+        addToast("Stopwatch dipause", "info");
+      }
+      saveAll();
+      render();
+    }
+
+    function resetTimer() {
+      const hasData = masterTime > 0 || runners.some(r => r.splits.length > 0);
+      if (hasData) {
+        openModal({
+          title: "Reset Semua?",
+          message: "Tindakan ini akan menghapus semua waktu dan data pelari. Apakah Anda yakin?",
+          type: "danger",
+          onConfirm: () => {
+            isRunning = false;
+            clearInterval(intervalId);
+            intervalId = null;
+            masterTime = 0;
+            analysisResult = null;
+            showAnalysis = false;
+            runners = runners.map(r => ({ ...r, splits: [], finished: false, finalTime: null }));
+            selectedRunnerIds = [];
+            addToast("Waktu berhasil di-reset", "success");
+            closeModal();
+            saveAll();
+          }
+        });
+      } else {
+        isRunning = false;
+        clearInterval(intervalId);
+        intervalId = null;
+        masterTime = 0;
+        addToast("Waktu di-reset", "info");
+        saveAll();
+      }
+    }
+
+    function addRunner() {
+      const newId = runners.length > 0 ? Math.max(...runners.map(r => r.id)) + 1 : 1;
+      runners.push({ id: newId, name: `Pelari ${newId}`, splits: [], finished: false, finalTime: null });
+      addToast(`Pelari ${newId} ditambahkan`, "success");
+      saveAll();
+    }
+
+    function toggleRunnerSelection(id) {
+      if (isRunning) return;
+      const idx = selectedRunnerIds.indexOf(id);
+      if (idx === -1) selectedRunnerIds.push(id); else selectedRunnerIds.splice(idx,1);
+      render();
+    }
+    function toggleSelectAll() {
+      if (isRunning) return;
+      if (selectedRunnerIds.length === runners.length && runners.length > 0) selectedRunnerIds = [];
+      else selectedRunnerIds = runners.map(r => r.id);
+      render();
+    }
+    function handleSmartDelete() {
+      const selectedCount = selectedRunnerIds.length;
+      if (selectedCount > 0) {
+        openModal({
+          title: `Hapus ${selectedCount} Pelari?`,
+          message: `Anda akan menghapus ${selectedCount} pelari yang dipilih beserta datanya.`,
+          type: 'danger',
+          onConfirm: () => {
+            runners = runners.filter(r => !selectedRunnerIds.includes(r.id));
+            selectedRunnerIds = [];
+            addToast(`${selectedCount} pelari dihapus`, 'info');
+            closeModal();
+            saveAll();
+          }
+        });
+      } else {
+        if (runners.length === 0) return;
+        openModal({
+          title: "Hapus Semua Peserta?",
+          message: "Semua peserta lari akan dihapus dari daftar. Data yang dihapus tidak dapat dikembalikan.",
+          type: "danger",
+          onConfirm: () => {
+            runners = [];
+            selectedRunnerIds = [];
+            addToast("Semua peserta berhasil dihapus", "info");
+            closeModal();
+            saveAll();
+          }
+        });
+      }
+    }
+
+    function updateRunnerName(id, newName) {
+      runners = runners.map(r => r.id === id ? { ...r, name: newName } : r);
+      saveAll();
+    }
+
+    function recordSplit(id) {
+      runners = runners.map(r => {
+        if (r.id === id) {
+          const lastSplitTime = r.splits.length > 0 ? r.splits[r.splits.length - 1].total : 0;
+          const lapTime = masterTime - lastSplitTime;
+          const newSplit = { index: r.splits.length + 1, total: masterTime, lap: lapTime, id: crypto.randomUUID() };
+          return { ...r, splits: [...r.splits, newSplit] };
+        }
+        return r;
+      });
+      saveAll();
+    }
+
+    function finishRunner(id) {
+      runners = runners.map(r => {
+        if (r.id === id) {
+          const lastSplitTime = r.splits.length > 0 ? r.splits[r.splits.length - 1].total : 0;
+          const lapTime = masterTime - lastSplitTime;
+          let newSplits = [...r.splits];
+          if (lapTime > 100) newSplits.push({ index: newSplits.length + 1, total: masterTime, lap: lapTime, isFinish: true, id: crypto.randomUUID() });
+          else if (newSplits.length > 0) newSplits[newSplits.length - 1].isFinish = true;
+          addToast(`${r.name} telah Finish!`, "success");
+          return { ...r, finished: true, finalTime: masterTime, splits: newSplits };
+        }
+        return r;
+      });
+      // If all finished, stop timer
+      if (isRunning && runners.length > 0 && runners.every(r => r.finished)) {
+        isRunning = false;
+        clearInterval(intervalId);
+        intervalId = null;
+        addToast("Semua pelari selesai!", "success");
+      }
+      saveAll();
+    }
+
+    function deleteSplit(runnerId, splitId) {
+      openModal({
+        title: "Hapus Split?",
+        message: "Menghapus split ini akan menghitung ulang durasi putaran. Lanjutkan?",
+        type: "danger",
+        onConfirm: () => {
+          runners = runners.map(r => {
+            if (r.id !== runnerId) return r;
+            const filtered = r.splits.filter(s => s.id !== splitId);
+            const recalculated = filtered.map((s, idx) => {
+              const prevTotal = idx === 0 ? 0 : filtered[idx - 1].total;
+              return { ...s, index: idx + 1, lap: s.total - prevTotal };
+            });
+            return { ...r, splits: recalculated };
+          });
+          addToast("Split berhasil dihapus", "info");
+          closeModal();
+          saveAll();
+        }
+      });
+    }
+
+    function exportToCSV() {
+      const finishedRunners = runners.filter(r => r.finished && r.finalTime !== null).sort((a,b)=>a.finalTime-b.finalTime);
+      const getRank = (id) => { const idx = finishedRunners.findIndex(r => r.id === id); return idx === -1 ? "-" : idx + 1; };
+      const headers = ["Peringkat","Nama Pelari","Lap #","Waktu Lap","Waktu Total","Status"];
+      const rows = runners.flatMap(r => r.splits.map(s => [getRank(r.id), `"${r.name}"`, s.index, formatTime(s.lap), formatTime(s.total), s.isFinish ? "Finish" : "Split"]));
+      const csvContent = [headers.join(","), ...rows.map(e=>e.join(","))].join("\n");
+      const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a'); a.href = url; a.download = `hasil_lomba_${new Date().toISOString().slice(0,10)}.csv`;
+      document.body.appendChild(a); a.click(); document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+      addToast("File CSV berhasil diunduh","success");
+    }
+
+    function downloadAnalysis() {
+      if (!analysisResult) return;
+      // minimal markdown -> html conversion (based on React version)
+      let htmlBody = analysisResult
+        .replace(/^### (.*$)/gim, '<h3 style="color: #4338ca; border-bottom: 1px solid #e0e7ff; padding-bottom: 5px; margin-top: 25px;">$1</h3>')
+        .replace(/^## (.*$)/gim, '<h2 style="color: #1e293b; margin-top: 30px;">$1</h2>')
+        .replace(/^# (.*$)/gim, '<h1 style="color: #4338ca;">$1</h1>')
+        .replace(/\*\*(.*?)\*\*/gim, '<strong>$1</strong>')
+        .replace(/\*(.*?)\*/gim, '<em>$1</em>')
+        .replace(/^\- (.*$)/gim, '<li style="margin-bottom: 5px;">$1</li>')
+        .replace(/^\* (.*$)/gim, '<li style="margin-bottom: 5px;">$1</li>')
+        .replace(/\n/gim, '<br />');
+
+      const fullHtml = `
+        <!doctype html><html lang="id"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Laporan Analisis Performa</title>
+        <style>body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;line-height:1.6;color:#334155;background:#f8fafc;padding:40px} .container{max-width:800px;margin:0 auto;background:#fff;padding:40px;border-radius:12px;border:1px solid #e2e8f0}</style>
+        </head><body><div class="container"><h1>Laporan Analisis Performa</h1><div class="subtitle">Dibuat oleh AI Coach - Multi Runner Pro</div><div class="content">${htmlBody}</div><div class="footer" style="margin-top:50px;padding-top:20px;border-top:1px solid #e2e8f0;text-align:center;font-size:12px;color:#94a3b8">Dokumen ini dibuat otomatis pada ${new Date().toLocaleString('id-ID', { dateStyle: 'full', timeStyle: 'short' })}</div></div></body></html>
+      `;
+      const blob = new Blob([fullHtml], { type: 'text/html;charset=utf-8;' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a'); a.href = url; a.download = `Laporan_Pelatih_${new Date().toISOString().slice(0,10)}.html`;
+      document.body.appendChild(a); a.click(); document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+      addToast("Laporan dokumen berhasil diunduh","success");
+    }
+
+    function handleTargetChange(val) {
+      targetPaceStr = val;
+      targetPaceMs = parseTargetToMs(val);
+      saveAll();
+    }
+
+    function downloadImportTemplate() {
+      const csvContent = "Nama Pelari\nBudi Santoso\nSiti Aminah\nAhmad Yani\nDewi Sartika";
+      const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a'); a.href = url; a.download = "template_nama_pelari.csv";
+      document.body.appendChild(a); a.click(); document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+      addToast("Template berhasil diunduh","success");
+    }
+
+    function handleImportFile(file) {
+      const reader = new FileReader();
+      reader.onload = (e) => {
+        const text = e.target.result;
+        const lines = text.split(/\r?\n/);
+        const startIndex = lines[0].toLowerCase().includes('nama') ? 1 : 0;
+        const newRunners = [];
+        let currentId = runners.length > 0 ? Math.max(...runners.map(r => r.id)) + 1 : 1;
+        for (let i = startIndex; i < lines.length; i++) {
+          const name = lines[i].trim().replace(/^"|"$/g, '').replace(/^'|'$/g, '');
+          if (name) newRunners.push({ id: currentId++, name, splits: [], finished: false, finalTime: null });
+        }
+        if (newRunners.length > 0) {
+          runners = [...runners, ...newRunners];
+          addToast(`Berhasil mengimpor ${newRunners.length} pelari!`, "success");
+          saveAll();
+        } else {
+          addToast("Tidak ada nama valid ditemukan", "error");
+        }
+      };
+      reader.readAsText(file);
+    }
+    fileInput.addEventListener('change', (e)=> {
+      const f = e.target.files[0];
+      if (f) handleImportFile(f);
+      fileInput.value = null;
+    });
+
+    async function analyzeRaceWithAI() {
+      const hasData = runners.some(r=>r.splits.length>0);
+      if (!hasData) { addToast("Belum ada data untuk dianalisis","error"); return; }
+      isAnalyzing = true; showAnalysis = true; isAnalysisOpen = true; addToast("Memulai analisis AI...", "info"); render();
+      try {
+        const raceData = runners.map(r => {
+          const laps = r.splits.map(s => `${formatTime(s.lap)}`).join(', ');
+          return `Pelari: ${r.name}\nStatus: ${r.finished ? 'Selesai' : 'Lari'}\nTotal: ${r.finished ? formatTime(r.finalTime) : '-'}\nLaps: [${laps}]`;
+        }).join('\n\n');
+        const systemPrompt = `Anda pelatih lari atletik. Analisis data pelari berikut. Berikan wawasan singkat untuk SETIAP pelari. Gunakan format Markdown. **JANGAN gunakan tabel**, gunakan bullet points atau list agar mudah dibaca di mobile. Gunakan Bahasa Indonesia.`;
+        const userPrompt = `Data lari saat ini:\n\n${raceData}`;
+        const apiKey = ""; // <-- user must fill
+        if (!apiKey) {
+          isAnalyzing = false;
+          analysisResult = "API key belum diset. Silakan tambahkan API key di kode untuk memanggil model AI.";
+          addToast("API Key belum diset", "error");
+          render();
+          return;
+        }
+        const response = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-09-2025:generateContent?key=${apiKey}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ contents: [{ parts: [{ text: userPrompt }] }], systemInstruction: { parts: [{ text: systemPrompt }] } })
+        });
+        const data = await response.json();
+        if (data.error) throw new Error(data.error.message);
+        analysisResult = data.candidates?.[0]?.content?.parts?.[0]?.text || "Gagal mendapatkan respons.";
+        addToast("Analisis AI Selesai!", "success");
+      } catch(err) {
+        console.error(err);
+        analysisResult = "Gagal analisis AI.";
+        addToast("Terjadi kesalahan pada AI", "error");
+      } finally {
+        isAnalyzing = false; render();
+      }
+    }
+
+    // Grid logic
+    function toggleGridCols() {
+      const sequence = ['auto',1,2,3,4];
+      const idx = sequence.indexOf(gridCols);
+      const next = sequence[(idx+1) % sequence.length];
+      gridCols = next;
+      let label = "";
+      if (next === 'auto') label = "Layout: Otomatis";
+      else if (next === 1) label = "Layout: 1 Kolom (List)";
+      else label = `Layout: ${next} Kolom`;
+      addToast(label,'info');
+      saveAll();
+    }
+    function getGridClass() {
+      switch(gridCols) {
+        case 1: return "grid-cols-1";
+        case 2: return "grid-cols-1 md:grid-cols-2";
+        case 3: return "grid-cols-1 md:grid-cols-2 lg:grid-cols-3";
+        case 4: return "grid-cols-1 md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4";
+        default: return "grid-cols-1 md:grid-cols-2 lg:grid-cols-2 xl:grid-cols-3";
+      }
+    }
+
+    // derived data helpers
+    function getFinishedSorted() {
+      return runners.filter(r => r.finished && r.finalTime !== null).sort((a,b)=>a.finalTime-b.finalTime);
+    }
+    function getRankData(id) {
+      const finished = getFinishedSorted();
+      const index = finished.findIndex(r=>r.id===id);
+      if (index === -1) return null;
+      return {
+        rank: index + 1,
+        label: index === 0 ? "Juara 1" : index === 1 ? "Juara 2" : index === 2 ? "Juara 3" : `Posisi ${index+1}`,
+        color: index === 0 ? "text-yellow-600 bg-yellow-100 border-yellow-200" : index === 1 ? "text-slate-600 bg-slate-200 border-slate-300" : index === 2 ? "text-orange-700 bg-orange-100 border-orange-200" : "text-slate-500 bg-slate-100 border-slate-200",
+        iconColor: index === 0 ? "text-yellow-500" : index === 1 ? "text-slate-400" : index === 2 ? "text-orange-500" : "text-slate-400"
+      };
+    }
+
+    function computeRunnerStats() {
+      const stats = {};
+      runners.forEach(r => {
+        if (r.splits.length > 0) {
+          const laps = r.splits.map(s => s.lap);
+          const minLap = Math.min(...laps);
+          const avgLap = laps.reduce((a,b)=>a+b,0)/laps.length;
+          stats[r.id] = { minLap, avgLap };
+        }
+      });
+      return stats;
+    }
+
+    function getProcessedSplits() {
+      let splits = runners.flatMap(r => r.splits.map(s => ({ ...s, runnerName: r.name, runnerId: r.id })));
+      if (filterRunnerId !== 'all') {
+        splits = splits.filter(s => s.runnerId.toString() === filterRunnerId);
+      }
+      if (sortMode === 'chronological') {
+        return splits.sort((a,b)=>b.total - a.total);
+      } else {
+        return splits.sort((a,b)=>{
+          if (a.runnerId !== b.runnerId) return a.runnerId - b.runnerId;
+          return a.index - b.index;
+        });
+      }
+    }
+
+    function computeChartData() {
+      const maxLaps = Math.max(0, ...runners.map(r => r.splits.length));
+      const data = [];
+      for (let i=1;i<=maxLaps;i++) {
+        const point = { lapName: `Lap ${i}` };
+        runners.forEach(r => {
+          if (filterRunnerId !== 'all' && r.id.toString() !== filterRunnerId) return;
+          const split = r.splits.find(s=>s.index===i);
+          if (split) point[r.name] = split.lap;
+        });
+        data.push(point);
+      }
+      return data;
+    }
+
+    // Markdown renderer (simplified to match React logic)
+    function renderMarkdown(md) {
+      if (!md) return `<div class="text-slate-400 italic text-center py-2">Tidak ada data analisis.</div>`;
+      const lines = md.split('\n');
+      const parseInline = (text) => {
+        // bold
+        let t = text.replace(/\*\*(.*?)\*\*/g, '<strong class="font-bold text-slate-800">$1</strong>');
+        // italic
+        t = t.replace(/\*(.*?)\*/g, '<em class="italic text-slate-600 bg-slate-100 px-1 rounded">$1</em>');
+        return t;
+      };
+      let out = '<div class="space-y-2 text-sm text-slate-600 leading-relaxed">';
+      lines.forEach(line => {
+        const trimmed = line.trim();
+        if (!trimmed) { out += '<div class="h-2"></div>'; return; }
+        if (trimmed.startsWith('###')) { out += `<h3 class="text-base font-bold text-indigo-700 mt-4 mb-2 pb-1 border-b border-indigo-50">${parseInline(trimmed.replace(/^###\s*/,''))}</h3>`; return; }
+        if (trimmed.startsWith('#')) { out += `<h3 class="text-lg font-bold text-slate-800 mt-4 mb-2">${parseInline(trimmed.replace(/^#+\s*/,''))}</h3>`; return; }
+        if (trimmed.startsWith('- ') || trimmed.startsWith('* ')) { out += `<div class="ml-2 flex items-start gap-2 mb-1"><span class="text-indigo-400 mt-1.5 text-[8px]">●</span><span class="flex-1">${parseInline(trimmed.replace(/^[-*]\s/,''))}</span></div>`; return; }
+        const numberMatch = trimmed.match(/^(\d+)\.\s(.*)/);
+        if (numberMatch) { out += `<div class="ml-2 flex items-start gap-2 mb-1 bg-slate-50/50 p-1 rounded"><span class="font-bold text-indigo-600 min-w-[1.2rem]">${numberMatch[1]}.</span><span class="flex-1">${parseInline(numberMatch[2])}</span></div>`; return; }
+        if (trimmed === '---' || trimmed === '***') { out += `<hr class="my-4 border-slate-200" />`; return; }
+        if (trimmed.startsWith('|')) {
+          const cells = trimmed.split('|').filter((c,i,arr) => { return (i!==0 && i!==arr.length-1) || c.trim() !== ''; });
+          const isSeparator = cells.every(c=>/^[\s:.-]+$/.test(c));
+          if (isSeparator) { return; }
+          out += `<div class="flex w-full border-b border-slate-100 last:border-0 bg-slate-50/30">`;
+          cells.forEach((cell,cIdx) => {
+            out += `<div class="flex-1 p-2 text-xs border-r border-slate-100 last:border-0 first:font-semibold">${parseInline(cell.trim())}</div>`;
+          });
+          out += `</div>`;
+          return;
+        }
+        out += `<div class="min-h-[1.2em]">${parseInline(line)}</div>`;
+      });
+      out += '</div>';
+      return out;
+    }
+
+    // --- Render full app ---
+    function render() {
+      const root = document.getElementById('app');
+      root.innerHTML = `
+        <div class="sticky top-0 z-20 bg-white border-b border-slate-200 shadow-sm px-4 py-3">
+          <div class="max-w-6xl mx-auto flex flex-col xl:flex-row items-center justify-between gap-4">
+            <div class="flex flex-col items-center xl:items-start min-w-[180px]">
+              <h1 class="text-sm font-bold text-slate-500 uppercase tracking-wider">Multi-Runner Pro</h1>
+              <div id="master-time" class="text-4xl md:text-5xl font-mono font-bold text-blue-600 tabular-nums tracking-tight leading-none my-1">${formatTime(masterTime)}</div>
+            </div>
+            <div class="flex flex-wrap justify-center gap-2">
+              <button id="toggle-timer" class="flex items-center gap-2 px-5 py-2.5 rounded-full font-bold text-white shadow-md ${isRunning ? 'bg-orange-500 hover:bg-orange-600' : 'bg-green-600 hover:bg-green-700'}">${isRunning ? 'Pause' : 'Start'}</button>
+              <button id="reset-timer" class="flex items-center gap-2 px-5 py-2.5 rounded-full font-bold bg-slate-200 text-slate-700 hover:bg-slate-300 ${masterTime === 0 && runners.every(r=>r.splits.length===0) ? 'opacity-50 cursor-not-allowed' : ''}">Reset</button>
+              <div class="flex items-center bg-red-50 rounded-full border border-red-100 p-0.5 ${isRunning ? 'opacity-50 pointer-events-none grayscale' : ''}">
+                <button id="toggle-select-all" class="flex items-center justify-center w-10 h-10 rounded-full ${selectedRunnerIds.length === runners.length && runners.length>0 ? 'bg-red-200 text-red-700' : 'text-red-400 hover:bg-red-100'}"></button>
+                <div class="w-px h-6 bg-red-200 mx-0.5"></div>
+                <button id="smart-delete" class="flex items-center gap-2 px-3 py-2 rounded-full font-bold text-red-600 hover:bg-red-100">${selectedRunnerIds.length > 0 ? selectedRunnerIds.length : ''}<svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" fill="none" stroke="currentColor"><path d="M3 6h14M8 6v10m8-10v10M5 6l1-2h8l1 2" stroke-linecap="round" stroke-linejoin="round" stroke-width="2"/></svg></button>
+              </div>
+              <button id="add-runner" class="flex items-center gap-2 px-4 py-2.5 rounded-full font-bold bg-blue-100 text-blue-700 hover:bg-blue-200 transition-colors">+</button>
+            </div>
+            <div class="flex flex-wrap justify-center items-center gap-2">
+              <div class="flex items-center gap-1 bg-slate-50 p-1.5 rounded-lg border border-slate-200">
+                <button id="download-template" class="flex flex-col items-center justify-center w-12 h-10 rounded bg-white border border-slate-200 text-slate-500 hover:text-blue-600 hover:border-blue-300"><svg width="16" height="16" fill="none" stroke="currentColor"><rect x="2" y="3" width="12" height="10" rx="1" stroke-width="1.5"/></svg><span class="text-[9px] font-bold mt-0.5">Templat</span></button>
+                <button id="import-csv" class="flex flex-col items-center justify-center w-12 h-10 rounded bg-white border border-slate-200 text-slate-500 hover:text-green-600 hover:border-green-300">⤴<span class="text-[9px] font-bold mt-0.5">Import</span></button>
+              </div>
+              <div class="flex items-center justify-center h-[54px]">
+                <button id="toggle-grid" class="flex flex-col items-center justify-center w-14 h-[54px] rounded-lg bg-white border border-slate-200 text-slate-600 hover:text-indigo-600 hover:border-indigo-300 transition-all shadow-sm group">
+                  <svg width="20" height="20" fill="none" stroke="currentColor"><rect x="2" y="2" width="6" height="6" rx="1"/><rect x="12" y="2" width="6" height="6" rx="1"/><rect x="2" y="12" width="6" height="6" rx="1"/><rect x="12" y="12" width="6" height="6" rx="1"/></svg>
+                  <span class="text-[9px] font-bold mt-1">${gridCols === 'auto' ? 'Auto' : gridCols + ' Col'}</span>
+                </button>
+              </div>
+              <div class="flex items-center gap-2 bg-slate-100 p-2 rounded-lg border border-slate-200 h-[54px]">
+                <svg width="18" height="18" fill="none" stroke="currentColor"><circle cx="9" cy="9" r="8" stroke-width="1.2"/></svg>
+                <div class="flex flex-col">
+                  <label class="text-[10px] font-semibold text-slate-500 uppercase">Target Lap</label>
+                  <input id="target-input" type="text" placeholder="00:00" value="${targetPaceStr}" class="w-16 bg-transparent text-sm font-mono font-bold text-slate-700 focus:outline-none placeholder:text-slate-300 select-text" />
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="max-w-6xl mx-auto p-4 grid gap-4 ${getGridClass()}">
+          ${runners.length === 0 ? `
+            <div class="col-span-full py-12 flex flex-col items-center justify-center text-slate-400">
+              <svg width="48" height="48" fill="none" stroke="currentColor"><circle cx="24" cy="14" r="6"/><path d="M4 44c2-8 10-14 20-14s18 6 20 14" stroke-linecap="round" stroke-linejoin="round"/></svg>
+              <p class="text-lg font-semibold">Belum ada pelari</p>
+              <p class="text-sm">Klik tombol <span class="font-bold text-blue-500">+</span> untuk menambahkan pelari.</p>
+            </div>
+          ` : runners.map(runner => {
+            if (filterRunnerId !== 'all' && runner.id.toString() !== filterRunnerId) return '';
+            const rankData = getRankData(runner.id);
+            const isSelected = selectedRunnerIds.includes(runner.id);
+            return `
+              <div data-runner-id="${runner.id}" class="relative bg-white rounded-xl shadow-sm border-2 overflow-hidden transition-all ${runner.finished ? 'border-green-400 bg-green-50' : isSelected ? 'border-indigo-400 ring-2 ring-indigo-100' : 'border-white'}">
+                <div class="p-3 border-b flex justify-between items-center ${isSelected ? 'bg-indigo-50 border-indigo-200' : 'bg-slate-50/50 border-slate-100'}">
+                  <div class="flex items-center gap-3 flex-1">
+                    <div class="p-2 rounded-full ${runner.finished ? 'bg-green-200 text-green-700' : 'bg-indigo-100 text-indigo-600'}"><svg width="18" height="18" fill="none" stroke="currentColor"><circle cx="9" cy="9" r="8"/></svg></div>
+                    <input data-name-input="${runner.id}" type="text" value="${escapeHtml(runner.name)}" ${masterTime > 0 ? 'disabled' : ''} class="bg-transparent font-bold text-lg text-slate-700 focus:outline-none w-full disabled:cursor-default select-text" />
+                    ${rankData ? `<div class="flex items-center gap-1 px-2 py-0.5 rounded-md border text-xs font-bold uppercase ${rankData.color}"><svg width="12" height="12" fill="none" stroke="currentColor"><path d="M6 2l1.5 3 3 .5-2.2 2 0.5 3L6 10 3.2 11.5l0.5-3L1.5 6 4.5 5.5 6 2z"/></svg>${rankData.label}</div>` : '' }
+                  </div>
+                  <button data-select-btn="${runner.id}" class="p-2 rounded-lg transition-colors ${isRunning ? 'opacity-30 cursor-not-allowed' : ''} ${isSelected ? 'text-indigo-600 bg-indigo-100 hover:bg-indigo-200' : 'text-slate-300 hover:text-indigo-500 hover:bg-slate-100'}">
+                    ${isSelected ? '✔' : ''}
+                  </button>
+                </div>
+                <div class="p-4 flex justify-between items-center">
+                  <div>
+                    <div class="text-[10px] text-slate-500 uppercase font-bold tracking-wide">Total Waktu</div>
+                    <div class="text-3xl font-mono font-bold tabular-nums ${runner.finished ? 'text-green-600' : 'text-slate-800'}">${runner.finished ? formatTime(runner.finalTime) : formatTime(masterTime)}</div>
+                    ${runner.splits.length > 0 ? `<div class="mt-2 text-sm flex items-center gap-1.5 text-slate-600 bg-slate-100 px-2 py-1 rounded w-fit"><svg width="14" height="14" fill="none" stroke="currentColor"><path d="M10 3v4h4"/></svg><span>Lap ${runner.splits.length}:</span><span class="font-mono font-bold text-indigo-600">+${formatTime(runner.splits[runner.splits.length-1].lap)}</span></div>` : `<div class="mt-2 text-sm text-slate-400 italic h-6 flex items-center">Siap Lari...</div>`}
+                  </div>
+                  <div class="flex gap-2">
+                    ${!runner.finished ? `
+                      <button data-split-btn="${runner.id}" ${!isRunning ? 'disabled' : ''} class="group flex flex-col items-center justify-center w-14 h-14 rounded-2xl bg-indigo-50 text-indigo-600 border-2 border-indigo-100 hover:bg-indigo-600 hover:text-white hover:border-indigo-600 disabled:opacity-50 active:scale-95 transition-all">Flag<br><span class="text-[9px] font-bold">SPLIT</span></button>
+                      <button data-finish-btn="${runner.id}" ${(!isRunning && masterTime===0) ? 'disabled' : ''} class="group flex flex-col items-center justify-center w-14 h-14 rounded-2xl bg-slate-50 text-slate-500 border-2 border-slate-200 hover:bg-red-500 hover:text-white hover:border-red-500 disabled:opacity-50 active:scale-95 transition-all">Stop<br><span class="text-[9px] font-bold">STOP</span></button>
+                    ` : `
+                      <div class="flex flex-col items-center justify-center w-14 h-14 rounded-2xl border-2 animate-pulse ${rankData ? rankData.color : 'bg-green-100 text-green-600 border-green-200'}">${rankData ? '#'+rankData.rank : ''}</div>
+                    `}
+                  </div>
+                </div>
+              </div>
+            `;
+          }).join('')}
+        </div>
+
+        <div class="max-w-6xl mx-auto p-4 mt-2">
+          ${showAnalysis ? `
+            <div class="bg-white rounded-xl shadow-lg border border-indigo-100 overflow-hidden mb-6 relative ring-4 ring-indigo-50">
+              <div class="p-3 border-b border-indigo-50 flex items-center justify-between bg-indigo-50/50 cursor-pointer select-none">
+                <div class="flex items-center gap-2">
+                  <svg width="18" height="18" fill="none" stroke="currentColor"><path d="${isAnalysisOpen ? 'M4 9l4 4 8-8' : 'M9 4l4 4-4 4'}" /></svg>
+                  <h3 class="font-bold text-indigo-700 flex items-center gap-2 text-sm">${isAnalyzing ? 'Sedang Menganalisis...' : 'Analisis Pelatih AI'}</h3>
+                </div>
+                <div class="flex items-center gap-1">
+                  ${!isAnalyzing && analysisResult ? `<button id="download-analysis" class="p-1.5 text-indigo-400 hover:text-indigo-600 hover:bg-indigo-100 rounded-lg">⤓</button>` : ''}
+                  <button id="close-analysis" class="p-1.5 text-slate-400 hover:text-red-500 hover:bg-red-50 rounded-lg">×</button>
+                </div>
+              </div>
+              ${isAnalysisOpen ? `
+                <div class="p-5 text-sm leading-relaxed bg-gradient-to-b from-white to-slate-50 max-h-[400px] overflow-y-auto custom-scrollbar">
+                  ${isAnalyzing ? `<div class="flex flex-col items-center justify-center py-6 text-indigo-400 gap-2">⏳<span class="text-xs font-semibold">Sedang Menganalisis...</span></div>` : renderMarkdown(analysisResult)}
+                </div>
+              ` : ''}
+            </div>
+          ` : ''}
+
+          <div class="bg-white rounded-xl shadow-md border border-slate-200 overflow-hidden">
+            <div class="bg-slate-50 p-3 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
+              <div class="flex items-center gap-2 cursor-pointer select-none">
+                <svg width="20" height="20" fill="none" stroke="currentColor"><path d="${isDetailsOpen ? 'M6 9l6 6 6-6' : 'M6 15l6-6 6 6'}"/></svg>
+                <h2 class="font-bold text-slate-700 flex items-center gap-2"><svg width="18" height="18" fill="none" stroke="currentColor"><circle cx="9" cy="9" r="8"/></svg> Detail Putaran</h2>
+                <span class="text-xs font-medium text-slate-500 bg-slate-200 px-2 py-0.5 rounded-full">${getProcessedSplits().length}</span>
+              </div>
+              ${isDetailsOpen ? `
+                <div class="flex items-center gap-2 overflow-x-auto pb-1 md:pb-0">
+                  <div class="relative">
+                     <select id="filter-runner" class="pl-8 pr-3 py-1.5 bg-white border border-slate-300 text-slate-600 text-xs font-bold rounded-lg">
+                       <option value="all">Semua Pelari</option>
+                       ${runners.map(r=>`<option value="${r.id}">${escapeHtml(r.name)}</option>`).join('')}
+                     </select>
+                  </div>
+                  <div class="h-6 w-px bg-slate-300 mx-1"></div>
+                  <button id="toggle-sort" class="flex items-center gap-1.5 px-3 py-1.5 border text-xs font-bold rounded-lg ${sortMode === 'chronological' ? 'bg-indigo-50 border-indigo-200 text-indigo-700' : 'bg-white border-slate-300 text-slate-600'}">${sortMode === 'grouped' ? 'Per Pelari' : 'Live Feed'}</button>
+                  <div class="flex bg-slate-200 p-0.5 rounded-lg border border-slate-300">
+                    <button id="view-table" class="p-1 rounded-md ${viewMode === 'table' ? 'bg-white text-indigo-600 shadow-sm' : 'text-slate-500'}">Tbl</button>
+                    <button id="view-chart" class="p-1 rounded-md ${viewMode === 'chart' ? 'bg-white text-indigo-600 shadow-sm' : 'text-slate-500'}">Grf</button>
+                  </div>
+                  <div class="h-6 w-px bg-slate-300 mx-1"></div>
+                  <button id="export-csv" class="p-1.5 bg-white border border-slate-300 text-slate-600 hover:bg-slate-50 hover:text-green-600 rounded-lg">CSV</button>
+                  <button id="analyze-ai" class="flex items-center gap-1.5 px-3 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold rounded-lg">AI</button>
+                </div>
+              ` : ''}
+            </div>
+
+            ${isDetailsOpen ? `
+              <div class="max-h-[500px] overflow-y-auto custom-scrollbar bg-white">
+                ${viewMode === 'table' ? `
+                  <table class="w-full text-sm text-left border-collapse">
+                    <thead class="text-xs text-slate-500 uppercase bg-slate-100 sticky top-0 z-10">
+                      <tr>
+                        <th class="px-4 py-3 bg-slate-100 w-1/4">Nama Pelari</th>
+                        <th class="px-4 py-3 bg-slate-100 text-center w-16">Lap</th>
+                        <th class="px-4 py-3 bg-slate-100 text-right">Waktu Lap</th>
+                        <th class="px-4 py-3 bg-slate-100 text-right">Total</th>
+                        <th class="px-2 py-3 bg-slate-100 text-center w-10"></th>
+                      </tr>
+                    </thead>
+                    <tbody class="divide-y divide-slate-50">
+                      ${getProcessedSplits().length === 0 ? `<tr><td colspan="5" class="px-4 py-12 text-center text-slate-400 italic">Belum ada data rekaman waktu.</td></tr>` : ''}
+                      ${getProcessedSplits().map((split, idx, arr) => {
+                        const isGrouped = sortMode === 'grouped';
+                        const isNewRunner = idx === 0 || (isGrouped && split.runnerId !== arr[idx-1].runnerId);
+                        const isLastRowForRunner = isGrouped && (idx === arr.length-1 || split.runnerId !== arr[idx+1].runnerId);
+                        const stats = computeRunnerStats();
+                        const s = stats[split.runnerId];
+                        const isBestLap = s && split.lap === s.minLap && !split.isFinish;
+                        const rankData = getRankData(split.runnerId);
+                        let timeColorClass = "text-blue-600";
+                        if (targetPaceMs > 0 && !split.isFinish) timeColorClass = split.lap <= targetPaceMs ? "text-green-600" : "text-red-500";
+                        return `
+                          <tr class="group transition-colors ${split.isFinish ? 'bg-green-50/40' : 'hover:bg-slate-50'} ${isNewRunner && idx !== 0 ? 'border-t-4 border-slate-100' : ''}">
+                            <td class="px-4 py-2 font-bold text-slate-700 align-top">
+                              ${(!isGrouped || isNewRunner) ? `<div class="flex flex-col gap-1 py-1"><div class="flex items-center gap-2"><span class="text-sm">${escapeHtml(split.runnerName)}</span>${split.isFinish && rankData && rankData.rank<=3 ? '<svg width="14" height="14" fill="none" stroke="currentColor"><path d="M6 2l1.5 3 3 .5-2.2 2 0.5 3L6 10 3.2 11.5l0.5-3L1.5 6 4.5 5.5 6 2z"/></svg>' : ''}</div>${split.isFinish ? `<span class="text-[10px] uppercase px-1.5 py-0.5 rounded w-fit font-bold border ${rankData ? rankData.color : 'bg-green-100 text-green-700 border-green-200'}">${rankData ? rankData.label : 'Selesai'}</span>` : ''}</div>` : ''}
+                            </td>
+                            <td class="px-4 py-2 text-center text-slate-500 font-mono">${split.index}</td>
+                            <td class="px-4 py-2 text-right font-mono font-bold ${timeColorClass}">${isBestLap ? '🏆 ' : ''}+${formatTime(split.lap)}</td>
+                            <td class="px-4 py-2 text-right font-mono text-slate-500">${formatTime(split.total)}</td>
+                            <td class="px-2 py-2 text-center"><button data-delete-split="${split.id}" class="opacity-0 group-hover:opacity-100 text-slate-300 hover:text-red-500">×</button></td>
+                          </tr>
+                          ${isGrouped && isLastRowForRunner && s ? `<tr class="bg-slate-50 border-b border-slate-200"><td colspan="2" class="px-4 py-2 text-right text-xs font-bold text-slate-400 uppercase tracking-wide"><div class="flex items-center justify-end gap-1">Rata-rata:</div></td><td class="px-4 py-2 text-right font-mono text-xs font-bold text-slate-600">${formatTime(s.avgLap)}</td><td colspan="2"></td></tr>` : ''}
+                        `;
+                      }).join('')}
+                    </tbody>
+                  </table>
+                ` : `
+                  <div class="h-[400px] w-full p-4 bg-slate-50">
+                    <canvas id="chart-canvas" class="w-full h-full"></canvas>
+                    ${computeChartData().length === 0 ? `<div class="h-full flex flex-col items-center justify-center text-slate-400 italic">Belum ada data grafik.</div>` : ''}
+                  </div>
+                `}
+              </div>
+            ` : ''}
+          </div>
+        </div>
+
+        <div id="toast-container" class="fixed bottom-6 right-6 z-50 flex flex-col gap-2 pointer-events-none"></div>
+
+        ${modal.isOpen ? `
+          <div id="modal-root" class="fixed inset-0 z-[60] flex items-center justify-center p-4 bg-black/50 backdrop-blur-sm">
+            <div class="bg-white rounded-xl shadow-2xl max-w-sm w-full overflow-hidden">
+              <div class="p-6 flex items-start gap-4">
+                <div class="p-3 rounded-full shrink-0 ${modal.type === 'danger' ? 'bg-red-100 text-red-600' : 'bg-blue-100 text-blue-600'}">
+                  <svg width="24" height="24" fill="none" stroke="currentColor"><path d="${modal.type === 'danger' ? 'M12 9v4M12 17h.01' : 'M12 2v4'}" /></svg>
+                </div>
+                <div>
+                  <h3 class="text-lg font-bold text-slate-800 mb-1">${escapeHtml(modal.title || '')}</h3>
+                  <p class="text-sm text-slate-600">${escapeHtml(modal.message || '')}</p>
+                </div>
+              </div>
+              <div class="bg-slate-50 px-6 py-4 flex justify-end gap-3 border-t border-slate-100">
+                <button id="modal-cancel" class="px-4 py-2 text-sm font-semibold text-slate-600 hover:bg-slate-200 rounded-lg">Batal</button>
+                <button id="modal-confirm" class="px-4 py-2 text-sm font-semibold text-white rounded-lg ${modal.type === 'danger' ? 'bg-red-600 hover:bg-red-700' : 'bg-blue-600 hover:bg-blue-700'}">Ya, Lanjutkan</button>
+              </div>
+            </div>
+          </div>
+        ` : '' }
+      `;
+
+      // attach listeners for many interactive elements
+      attachListeners();
+      renderToasts();
+      renderModal();
+      renderChartIfNeeded();
+    }
+
+    // escape helper
+    function escapeHtml(s) {
+      if (!s) return '';
+      return String(s).replace(/[&<>"']/g, (m) => ({ '&': '&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;' }[m]));
+    }
+
+    function renderModal() {
+      const existing = document.getElementById('modal-root');
+      // modal is included in render() by template; we only need to attach listeners
+      if (modal.isOpen) {
+        const cancel = document.getElementById('modal-cancel');
+        const confirm = document.getElementById('modal-confirm');
+        if (cancel) cancel.onclick = () => { closeModal(); };
+        if (confirm) confirm.onclick = () => { if (typeof modal.onConfirm === 'function') modal.onConfirm(); };
+      }
+    }
+
+    // Chart rendering using Chart.js
+    function renderChartIfNeeded() {
+      const canvas = document.getElementById('chart-canvas');
+      if (!canvas) { if (lineChartInstance) { lineChartInstance.destroy(); lineChartInstance = null; } return; }
+      const chartData = computeChartData();
+      const labels = chartData.map(d => d.lapName);
+      const datasets = [];
+      const CHART_COLORS = ["#2563eb","#db2777","#ea580c","#16a34a","#9333ea","#0891b2"];
+      runners.forEach((r,i)=>{
+        if (filterRunnerId !== 'all' && r.id.toString() !== filterRunnerId) return;
+        const data = chartData.map(p => p[r.name] ?? null);
+        datasets.push({
+          label: r.name,
+          data,
+          borderColor: CHART_COLORS[i % CHART_COLORS.length],
+          borderWidth: 3,
+          spanGaps: true,
+          tension: 0.4,
+          pointRadius: 3
+        });
+      });
+      if (lineChartInstance) lineChartInstance.destroy();
+      lineChartInstance = new Chart(canvas.getContext('2d'), {
+        type: 'line',
+        data: { labels, datasets },
+        options: {
+          responsive: true,
+          plugins: {
+            legend: { position: 'top' },
+            tooltip: {
+              callbacks: {
+                label: (ctx) => {
+                  const v = ctx.raw;
+                  return v == null ? '' : `${formatTime(v)} — Waktu`;
+                }
+              }
+            }
+          },
+          scales: {
+            y: {
+              ticks: {
+                callback: (v) => formatTimeAxis(v)
+              }
+            }
+          }
+        }
+      });
+    }
+
+    // attach event listeners after render
+    function attachListeners() {
+      // header controls
+      const toggleBtn = document.getElementById('toggle-timer');
+      if (toggleBtn) toggleBtn.onclick = toggleTimer;
+      const resetBtn = document.getElementById('reset-timer');
+      if (resetBtn) resetBtn.onclick = resetTimer;
+      const addBtn = document.getElementById('add-runner');
+      if (addBtn) addBtn.onclick = () => { addRunner(); render(); };
+      const smartDeleteBtn = document.getElementById('smart-delete');
+      if (smartDeleteBtn) smartDeleteBtn.onclick = handleSmartDelete;
+      const selectAllBtn = document.getElementById('toggle-select-all');
+      if (selectAllBtn) selectAllBtn.onclick = () => { toggleSelectAll(); render(); };
+      const downloadTemplateBtn = document.getElementById('download-template');
+      if (downloadTemplateBtn) downloadTemplateBtn.onclick = downloadImportTemplate;
+      const importCsvBtn = document.getElementById('import-csv');
+      if (importCsvBtn) importCsvBtn.onclick = () => fileInput.click();
+      const toggleGridBtn = document.getElementById('toggle-grid');
+      if (toggleGridBtn) toggleGridBtn.onclick = () => { toggleGridCols(); render(); };
+      const targetInput = document.getElementById('target-input');
+      if (targetInput) {
+        targetInput.oninput = (e)=>{ handleTargetChange(e.target.value); };
+      }
+
+      // runner list: delegation for split/finish/select/name change
+      document.querySelectorAll('[data-split-btn]').forEach(b => {
+        b.onclick = (e) => {
+          const id = parseInt(b.getAttribute('data-split-btn'),10);
+          recordSplit(id); render();
+        };
+      });
+      document.querySelectorAll('[data-finish-btn]').forEach(b => {
+        b.onclick = (e) => {
+          const id = parseInt(b.getAttribute('data-finish-btn'),10);
+          finishRunner(id); render();
+        };
+      });
+      document.querySelectorAll('[data-select-btn]').forEach(b => {
+        b.onclick = (e) => {
+          const id = parseInt(b.getAttribute('data-select-btn'),10);
+          toggleRunnerSelection(id); render();
+        };
+      });
+      document.querySelectorAll('[data-name-input]').forEach(inp => {
+        inp.oninput = (e) => {
+          const id = parseInt(inp.getAttribute('data-name-input'),10);
+          updateRunnerName(id, e.target.value);
+          // don't re-render entire app to avoid losing focus — persist only
+          saveAll();
+        };
+      });
+
+      // details controls
+      const detailsToggle = document.querySelector('.bg-slate-50 p-3') || null;
+      // filter
+      const filterEl = document.getElementById('filter-runner');
+      if (filterEl) filterEl.onchange = (e) => { filterRunnerId = e.target.value; render(); };
+      const sortBtn = document.getElementById('toggle-sort');
+      if (sortBtn) sortBtn.onclick = ()=> { sortMode = sortMode === 'grouped' ? 'chronological' : 'grouped'; render(); };
+      const viewTableBtn = document.getElementById('view-table');
+      const viewChartBtn = document.getElementById('view-chart');
+      if (viewTableBtn) viewTableBtn.onclick = ()=> { viewMode='table'; render(); };
+      if (viewChartBtn) viewChartBtn.onclick = ()=> { viewMode='chart'; render(); };
+      const exportCsvBtn = document.getElementById('export-csv');
+      if (exportCsvBtn) exportCsvBtn.onclick = exportToCSV;
+      const analyzeAiBtn = document.getElementById('analyze-ai');
+      if (analyzeAiBtn) analyzeAiBtn.onclick = analyzeRaceWithAI;
+      const closeAnalysisBtn = document.getElementById('close-analysis');
+      if (closeAnalysisBtn) closeAnalysisBtn.onclick = ()=> { showAnalysis = false; render(); };
+      const downloadAnalysisBtn = document.getElementById('download-analysis');
+      if (downloadAnalysisBtn) downloadAnalysisBtn.onclick = downloadAnalysis;
+
+      // delete split buttons
+      document.querySelectorAll('[data-delete-split]').forEach(btn => {
+        btn.onclick = () => {
+          const splitId = btn.getAttribute('data-delete-split');
+          // need to find runner id for that split
+          let runnerId = null;
+          for (const r of runners) {
+            if (r.splits.some(s=>s.id===splitId)) { runnerId = r.id; break; }
+          }
+          if (runnerId) deleteSplit(runnerId, splitId);
+        };
+      });
+
+      // modal listeners are set in renderModal
+
+      // global stop when all finished
+      if (isRunning && runners.length > 0 && runners.every(r=>r.finished)) {
+        isRunning = false; clearInterval(intervalId); intervalId = null; addToast("Semua pelari selesai!", "success");
+      }
+    }
+
+    // init render and export buttons
+    render();
+
+    // expose some functions to console for debugging (optional)
+    window.multiRunner = {
+      getState: ()=> ({ masterTime, isRunning, runners, targetPaceStr, gridCols, selectedRunnerIds }),
+      start: ()=> { if (!isRunning) toggleTimer(); },
+      stop: ()=> { if (isRunning) toggleTimer(); }
+    };
+  })();
+  </script>
+</body>
+</html>
